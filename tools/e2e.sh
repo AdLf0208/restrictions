@@ -4,14 +4,24 @@
 # Slice 2 adds the sweep phase first: the movers move **every** entity in the run, not only
 # mobs (upstream's `getEntitiesOfClass(Entity.class, …)`). Two movers stand side by side at
 # z=-6 (powered) and z=-8 (unpowered), each with a dropped stack and an experience orb in its
-# front run; the powered pair must move west and the unpowered pair must not. SELFTEST=1
+# front run; the powered pair must move west and the unpowered pair must not. SELFTEST=sweep
 # inverts the item assertion.
+#
+# Slice 4 adds the player phase: a player is swept too, but its push is relayed to its own
+# client (`PlayerRef::set_velocity`), and a player wearing `restrictions:glassboots` is
+# skipped exactly as upstream's client copy skips them (`BaseTileEntity.java:80-98`,
+# `GlassBoots.java:33-35`). Three lanes: powered/no boots must pull, powered/glass boots must
+# hold, unpowered must hold. SELFTEST=1 inverts the player assertion.
 #
 # It also proves the content families the parity rule names: every carried block is placed and
 # read back (and an unknown id is refused), the loot table and the `#minecraft:needs_stone_tool`
 # tag are exercised in survival (wood drops nothing, stone drops exactly one), and every carried
 # recipe is crafted from the package's own JSON in a real crafting table (`--offscreen`, because a
 # headless client never opens that menu). SELFTEST=recipe inverts the first recipe's result.
+#
+# The fall-lift phase reads the lifted cow's saved `fall_distance`: an UP-facing mover forces it
+# to 1.0 while the cow's vertical velocity is above -0.5 (upstream's clause), so a lift is not
+# banked as a fall. SELFTEST=fall inverts that assertion.
 #
 # Slice 1's lanes (In The End at the feet plane y=65):
 #  - a powered Attractor (facing east) must pull the cow in its front run west
@@ -49,20 +59,25 @@
 #    once it lands, so the assertion uses the minimum x over the window.
 set -euo pipefail
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/restrictions
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 # Both binaries must come from the build the mod was compiled against: the game the
 # launcher built with it (see above) and a matching control client.
 CTL=${CTL:?set CTL to a horizon-ctl of the same build as GAME}
 GAME=${GAME:?set GAME to the launcher-built horizon-client that has this mod installed}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
 SOCK=${SOCK:-/tmp/opencode/restrictions-e2e.sock}
+# Where `ctl screenshot` writes the frame(s) the visual check reads; the hosted
+# workflow passes e2e-shots/ and uploads it as a 1-day artifact.
+SHOT_DIR=${SHOT_DIR:-$PORT/e2e-shots}
 COUNTERFACTUAL=${COUNTERFACTUAL:-0}
 NEGATIVE=${NEGATIVE:-0}
-# SELFTEST=1 keeps the powered run but asserts the attractor did NOT pull, so
-# the run must fail: the counterfactual proving the pull assertion can fail.
+# SELFTEST=1 keeps the powered run but asserts the player did NOT move, so
+# the run must fail: the counterfactual proving the player assertion can fail.
+# SELFTEST=sweep is the older inversion of the sweep item assertion.
 # SELFTEST=recipe runs the normal scenario and makes the recipe check expect the
 # wrong result, so the run must fail at that assertion instead.
+# SELFTEST=fall inverts the fall-lift assertion.
 SELFTEST=${SELFTEST:-0}
 # Since the SDK format (0.2.0) the blocks, models and data travel **inside the
 # package**: there is no `--dev-mod` folder and no embedded-content cache to
@@ -83,6 +98,7 @@ export XDG_CONFIG_HOME=$SCRATCH/config
 export HORIZON_NO_AUDIO=1
 mkdir -p "$(dirname "$SOCK")"
 rm -f "$SOCK"
+mkdir -p "$SHOT_DIR"
 
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 cow_at() { # cow_at Z: the only cow within 1.5 blocks of the lane z (lanes are 5 apart)
@@ -138,6 +154,69 @@ launch() { # launch WORLD
 echo "== launch in The End (one package: code and content together) =="
 cd "$SCRATCH"
 launch RestrictionsE2E
+
+echo "== player push: the player in the run is moved through its own client; glass boots skip it =="
+# Upstream's client copy (`BaseTileEntity.java:80-98`) is the push a player feels,
+# and glass boots skip it (`GlassBoots.java:33-35`). Three lanes on one floor,
+# attractors at x=0 facing east, the player standing at x=3.5 in each run:
+#   z=-32 powered, no boots  -> pulled west
+#   z=-34 powered, boots     -> stays
+#   z=-36 unpowered          -> stays
+# The server relays the client copy with PlayerRef::set_velocity, so the player is
+# read back at its server position (`data get entity @s Pos`).
+ctl command "execute in minecraft:the_end run tp @s 0 65 -40"
+ctl command "execute in minecraft:the_end run fill -3 64 -40 12 64 -30 minecraft:stone"
+ctl command "execute in minecraft:the_end run fill -3 65 -40 12 68 -30 minecraft:air"
+for z in -32 -34 -36; do
+    ctl command "execute in minecraft:the_end run setblock 0 65 $z restrictions:attractor[facing=east]"
+done
+ctl wait 5
+player_x() { # the @s player's x from the server's saved position
+    ctl command "data get entity @s Pos" | jq -r '.chat[0] // ""' \
+        | sed 's/.*\[//; s/\].*//' | cut -d, -f1 | tr -d 'dDfF '
+}
+power_at() { ctl command "execute in minecraft:the_end run setblock -1 65 $1 minecraft:redstone_block"; }
+unpower_at() { ctl command "execute in minecraft:the_end run setblock -1 65 $1 minecraft:air"; }
+player_lane() { # player_lane Z WANT_MOVED [POWER]
+    local z=$1 want=$2 power=${3:-1} before min max x
+    ctl command "execute in minecraft:the_end run tp @s 3.5 65 $z"
+    ctl wait 10
+    before=$(player_x); need "$before" "player x"
+    [ "$power" = 1 ] && power_at "$z"
+    min=$before; max=$before
+    for _ in $(seq 1 8); do
+        ctl wait 5
+        x=$(player_x); need "$x" "player x in lane $z"
+        read -r min max < <(acc "$min" "$max" "$x")
+    done
+    [ "$power" = 1 ] && unpower_at "$z"
+    echo "  player lane z=$z: $before -> ${min}..${max} (power=$power want moved=$want)"
+    if [ "$want" = 1 ] && [ "$SELFTEST" = 1 ]; then
+        # The inverted assertion: the powered run's player must be asserted NOT to
+        # move, so this run fails here with the values that prove the real one bites.
+        awk -v b="$before" -v m="$min" 'BEGIN { exit !((b - m) < 0.2) }' \
+            || { echo "FAIL: selftest (selftest, must fail): the player in the powered run is asserted not to move (before=$before min=$min)" >&2; ctl logs --lines 40 >&2; exit 1; }
+        echo "SELFTEST PASS (unreachable: the flipped player assertion must fail)"
+        exit 1
+    elif [ "$want" = 1 ]; then
+        awk -v b="$before" -v m="$min" 'BEGIN { exit !((b - m) > 0.4) }' \
+            || { echo "FAIL: the powered attractor did not pull the player (before=$before min=$min)" >&2; ctl logs --lines 40 >&2; exit 1; }
+    else
+        awk -v b="$before" -v m="$min" -v M="$max" 'BEGIN { exit !(((b - m) < 0.2) && ((M - b) < 0.2)) }' \
+            || { echo "FAIL: the player moved in a lane that must hold it (before=$before window=$min..$max)" >&2; ctl logs --lines 40 >&2; exit 1; }
+    fi
+    ctl command "execute in minecraft:the_end run tp @s 0 65 -40"
+    ctl wait 5
+}
+player_lane -32 1
+ctl command "item replace entity @s armor.feet with restrictions:glassboots"
+ctl wait 2
+player_lane -34 0
+ctl command "item replace entity @s armor.feet with minecraft:air"
+ctl wait 2
+player_lane -36 0 0
+ctl command "execute in minecraft:the_end run tp @s 0 65 -6"
+ctl wait 2
 
 echo "== sweep: dropped items and experience orbs, not only mobs (powered z=-6, unpowered z=-8) =="
 # The player must stand clear of both runs and, for the orbs, more than the 8-block
@@ -195,11 +274,11 @@ for _ in $(seq 1 12); do
 done
 echo "sweep:  ItemMe=${min_item}..${max_item} ItemControl=${min_item_ctl}..${max_item_ctl}"
 echo "sweep:  OrbMe=${min_orb}..${max_orb} OrbControl=${min_orb_ctl}..${max_orb_ctl}"
-if [ "$SELFTEST" = 1 ]; then
+if [ "$SELFTEST" = sweep ]; then
     # The inverted assertion: the powered run's item must be asserted NOT to move, so
     # this run fails at this line with the values that prove the real assertion bites.
     awk -v before="$before_item" -v min="$min_item" 'BEGIN { exit !((before - min) < 0.1) }' \
-        || { echo "FAIL: selftest: the item in the powered run is asserted not to move (before=$before_item min=$min_item)" >&2; ctl logs --lines 40 >&2; exit 1; }
+        || { echo "FAIL: selftest (selftest: must fail): the item in the powered run is asserted not to move (before=$before_item min=$min_item)" >&2; ctl logs --lines 40 >&2; exit 1; }
 fi
 awk -v before="$before_item" -v min="$min_item" 'BEGIN { exit !((before - min) > 0.4) }' \
     || { echo "FAIL: the powered attractor did not pull the dropped item (before=$before_item min=$min_item)" >&2; ctl logs --lines 40 >&2; exit 1; }
@@ -220,6 +299,49 @@ ctl command "execute in minecraft:the_end run fill 1 64 -8 5 64 -8 minecraft:air
 ctl command "execute in minecraft:the_end run tp @s 0 65 -6"
 ctl wait 2
 
+echo "== one way: the no-collision block shoves along its facing =="
+# Upstream's One Way is `noCollission()` and adds `facing * 0.2` on `entityInside` for every
+# entity (`OneWayBlock.java:25-36,41-48`). The block declares an empty movement collision
+# (`collision_shapes`), so an entity passes through it and the inside walk hears it; the Part
+# queues the push. Two lanes, same x: a stack dropped above each block falls through it, and
+# the east-facing lane must end east of where it started while the west-facing lane ends west
+# -- the reversed block is the differential (a port that ignored `facing` fails one of them).
+ctl command "execute in minecraft:the_end run tp @s 0 65 -46"
+ctl command "execute in minecraft:the_end run fill -4 64 -50 8 64 -42 minecraft:stone"
+ctl command "execute in minecraft:the_end run fill -4 65 -50 8 70 -42 minecraft:air"
+ctl command "execute in minecraft:the_end run setblock 0 65 -44 restrictions:oneway[facing=east]"
+ctl command "execute in minecraft:the_end run setblock 0 65 -48 restrictions:oneway[facing=west]"
+ctl wait 3
+ctl command "execute in minecraft:the_end run summon minecraft:item 0.5 69.0 -43.5 {Item:{id:\"minecraft:cobblestone\",count:1},PickupDelay:32767s}"
+ctl command "execute in minecraft:the_end run summon minecraft:item 0.5 69.0 -47.5 {Item:{id:\"minecraft:cobblestone\",count:1},PickupDelay:32767s}"
+ctl wait 3
+east_id=$(item_at -43.5); need "$east_id" "OneWayEast"
+west_id=$(item_at -47.5); need "$west_id" "OneWayWest"
+before_east=$(item_x "$east_id"); need "$before_east" "OneWayEast x"
+before_west=$(item_x "$west_id"); need "$before_west" "OneWayWest x"
+ctl wait 60
+after_east=$(item_x "$east_id"); after_west=$(item_x "$west_id")
+[ -n "$after_east" ] || { echo "FAIL: OneWayEast disappeared during the run" >&2; ctl logs --lines 40 >&2; exit 1; }
+[ -n "$after_west" ] || { echo "FAIL: OneWayWest disappeared during the run" >&2; ctl logs --lines 40 >&2; exit 1; }
+echo "  oneway: east $before_east -> $after_east (want east); west $before_west -> $after_west (want west, never east)"
+if [ "$SELFTEST" = oneway ]; then
+    # The inverted assertion: the east lane must be asserted NOT to move east, so this run
+    # fails here with the values that prove the real assertion bites.
+    awk -v b="$before_east" -v a="$after_east" 'BEGIN { exit !((a - b) < 0.2) }' \
+        || { echo "FAIL: selftest (selftest: must fail): the east-facing one-way is asserted not to shove (before=$before_east after=$after_east)" >&2; ctl logs --lines 40 >&2; exit 1; }
+fi
+awk -v b="$before_east" -v a="$after_east" 'BEGIN { exit !((a - b) > 0.2) }' \
+    || { echo "FAIL: the east-facing one-way did not shove the stack east (before=$before_east after=$after_east)" >&2; ctl logs --lines 40 >&2; exit 1; }
+awk -v b="$before_west" -v a="$after_west" 'BEGIN { exit !((a - b) < 0.2) }' \
+    || { echo "FAIL: the west-facing one-way shoved the stack east (before=$before_west after=$after_west)" >&2; ctl logs --lines 40 >&2; exit 1; }
+awk -v b="$before_west" -v a="$after_west" 'BEGIN { exit !((b - a) > 0.2) }' \
+    || { echo "FAIL: the west-facing one-way did not shove the stack west (before=$before_west after=$after_west)" >&2; ctl logs --lines 40 >&2; exit 1; }
+ctl command "execute in minecraft:the_end run kill @e[type=minecraft:item]"
+ctl command "execute in minecraft:the_end run setblock 0 65 -44 minecraft:air"
+ctl command "execute in minecraft:the_end run setblock 0 65 -48 minecraft:air"
+ctl command "execute in minecraft:the_end run tp @s 0 65 -6"
+ctl wait 2
+
 echo "== blocks: place and read back every carried block; break in SURVIVAL for the loot table and the stone-tool tag =="
 # Vanilla 26.3 refuses an unknown content id with a chat line, so that assertion reads the
 # parsed reply, not an exit code (`ctl command` answers ok:true either way).
@@ -229,7 +351,8 @@ case "$unknown" in
     *"Unknown block type 'restrictions:no_such_block'"*) ;;
     *) echo "FAIL: an unknown block id was not refused: $unknown" >&2; ctl logs --lines 40 >&2; exit 1;;
 esac
-# The one-way pair is placed and read back (neither has behaviour yet: see notes.md Gaps).
+# The one-way pair is placed and read back (the wall is still inert: see notes.md Gaps;
+# the One Way push has its own phase above).
 ctl command "execute in minecraft:the_end run fill 1 63 -14 6 63 -10 minecraft:stone"
 ctl command "execute in minecraft:the_end run fill 1 64 -14 6 68 -10 minecraft:air"
 ctl command "execute in minecraft:the_end run setblock 2 64 -12 restrictions:attractor[facing=east]"
@@ -432,7 +555,7 @@ echo "block:  $(ctl block 0 65 0)"
 
 if [ "$COUNTERFACTUAL" = 0 ] && [ "$SELFTEST" = 1 ]; then
     awk -v before="$before_pull" -v min="$min_pull" 'BEGIN { exit !((before - min) < 0.1) }' \
-        || { echo "FAIL: selftest: the powered attractor's pull is asserted absent (before=$before_pull min=$min_pull)" >&2; ctl logs --lines 40 >&2; exit 1; }
+        || { echo "FAIL: selftest (selftest, must fail): the powered attractor's pull is asserted absent (before=$before_pull min=$min_pull)" >&2; ctl logs --lines 40 >&2; exit 1; }
     echo "SELFTEST PASS (unreachable: the flipped assertion above must fail)"
     exit 1
 elif [ "$COUNTERFACTUAL" = 0 ]; then
@@ -460,6 +583,53 @@ awk -v before="$before_below" -v min="$min_below" 'BEGIN { exit !(before - min >
     || { echo "FAIL: the cow one block below the run was not pulled (before=$before_below window=$min_below..$max_below)" >&2; ctl logs --lines 40 >&2; exit 1; }
 awk -v before="$before_under" -v min="$min_under" -v max="$max_under" 'BEGIN { exit !((before - min) < 0.2 && (max - before) < 0.2) }' \
     || { echo "FAIL: the cow two blocks below the run moved (before=$before_under window=$min_under..$max_under)" >&2; ctl logs --lines 40 >&2; exit 1; }
+
+echo "== fall lift: an up-facing mover stamps fall distance while it lifts =="
+# Upstream `BaseTileEntity.java:73-75`: after the push, an UP-facing mover forces
+# `fallDistance = 1.0` while the pushed entity's vertical velocity is above -0.5, so a lift
+# is not banked as a fall. Two identical shafts: a powered up-facing pusher with a cow it
+# lifts (`lift`) and an unpowered twin (`stay`). Their saved `fall_distance` NBT is read
+# after the same window: 1.0d for the lifted cow, 0.0d for the control. SELFTEST=fall
+# asserts the stamp is absent on the lifted cow, so it must fail.
+ctl command "execute in minecraft:the_end run tp @s 0 65 -20"
+ctl command "execute in minecraft:the_end run fill -2 65 -26 2 90 -22 minecraft:stone"
+ctl command "execute in minecraft:the_end run fill -1 65 -25 1 90 -23 minecraft:air"
+ctl command "execute in minecraft:the_end run setblock 0 64 -24 restrictions:pusher[facing=up]"
+ctl command "execute in minecraft:the_end run fill 4 65 -26 8 90 -22 minecraft:stone"
+ctl command "execute in minecraft:the_end run fill 5 65 -25 7 90 -23 minecraft:air"
+ctl command "execute in minecraft:the_end run setblock 6 64 -24 restrictions:pusher[facing=up]"
+ctl command "execute in minecraft:the_end run summon minecraft:cow 0.5 65 -23.5 {NoAI:1b,Tags:[\"lift\"]}"
+ctl command "execute in minecraft:the_end run summon minecraft:cow 6.5 65 -23.5 {NoAI:1b,Tags:[\"stay\"]}"
+ctl wait 5
+fall_value() { # fall_value TAG: the cow's saved fall_distance as a bare number
+    ctl command "data get entity @e[tag=$1,limit=1] fall_distance" \
+        | jq -r '.chat[0] // ""' \
+        | awk '{ v=$NF; sub(/[dDfF]$/, "", v); print v }'
+}
+fall_before=$(fall_value lift)
+ctl command "execute in minecraft:the_end run setblock 1 64 -24 minecraft:redstone_block"
+ctl command "data merge entity @e[tag=lift,limit=1] {NoAI:0b}"
+ctl wait 30
+fall_powered=$(fall_value lift)
+fall_control=$(fall_value stay)
+echo "  fall: before=$fall_before powered=$fall_powered control=$fall_control (want 1.0 lifted, 0.0 control)"
+for v in "$fall_powered" "$fall_control"; do
+    case "$v" in
+        ''|*[!0-9.eE+-]*) echo "FAIL: no numeric fall_distance readout (got '$v')" >&2; ctl logs --lines 40 >&2; exit 1;;
+    esac
+done
+if [ "$SELFTEST" = fall ]; then
+    awk -v v="$fall_powered" 'BEGIN { exit !(v < 0.9 || v > 1.1) }' \
+        || { echo "FAIL: selftest (selftest: must fail): the up-facing mover is asserted not to stamp fall distance (powered=$fall_powered)" >&2; ctl logs --lines 40 >&2; exit 1; }
+fi
+awk -v v="$fall_powered" 'BEGIN { exit !(v > 0.9 && v < 1.1) }' \
+    || { echo "FAIL: an up-facing pusher did not stamp fall distance 1.0 while lifting (before=$fall_before powered=$fall_powered)" >&2; ctl logs --lines 40 >&2; exit 1; }
+awk -v v="$fall_control" 'BEGIN { exit !(v > -0.1 && v < 0.1) }' \
+    || { echo "FAIL: the unpowered twin stamped fall distance (control=$fall_control)" >&2; ctl logs --lines 40 >&2; exit 1; }
+ctl command "execute in minecraft:the_end run setblock 1 64 -24 minecraft:air"
+ctl command "execute in minecraft:the_end run kill @e[tag=lift]"
+ctl command "execute in minecraft:the_end run kill @e[tag=stay]"
+ctl wait 2
 
 echo "== placement: the block keeps the placer's horizontal facing =="
 # A wide floor south of the push lanes. The player stands on the side the
@@ -552,6 +722,9 @@ place_at 12 30 14.5 30.5 east
 place_at 18 30 15.5 30.5 west
 
 echo "== recipes: every carried recipe crafts against its declared pattern =="
+# The recipe phase reads the delivered package. The hosted workflow builds it on the
+# runner when this root file is absent (BUILD_PACKAGE_IF_MISSING), so the check is explicit.
+[ -f "$PORT/restrictions.hmod" ] || { echo "FAIL: missing delivered package $PORT/restrictions.hmod" >&2; exit 1; }
 # The five carried recipes are read out of the delivered package by the helper, so
 # this phase cannot drift from the data the package ships: each pattern is placed in
 # a real crafting table, the result id and count are asserted, and the ingredients
@@ -568,16 +741,15 @@ ctl command "execute in minecraft:the_end run fill 13 63 28 17 63 32 minecraft:s
 ctl command "execute in minecraft:the_end run fill 13 64 28 17 66 32 minecraft:air"
 ctl command "execute in minecraft:the_end run setblock 14 64 28 minecraft:crafting_table"
 ctl tp 15.5 64 30
-# `ctl interact` clicks where the crosshair points: aim at the table's top face and let a
-# few ticks carry the rotation to the server before the script clicks it.
-ctl look-at-block 14 64 28 up >/dev/null
-ctl wait 6
+# `ctl interact X Y Z` takes the block's coordinates (it does not read the crosshair), so no
+# aim step is needed here; the helper clicks the table itself. Let the tp settle first.
+ctl wait 6 || { echo "FAIL: the wait before the recipe check failed" >&2; exit 1; }
 if [ "$SELFTEST" = recipe ]; then
-    SELFTEST=1 python3 "$PORT/tools/craft_recipes.py" "$SOCK" "$CTL" 14 64 28 "$PORT/restrictions.hmod"
+    SHOT_DIR="$SHOT_DIR" SELFTEST=1 python3 "$PORT/tools/craft_recipes.py" "$SOCK" "$CTL" 14 64 28 "$PORT/restrictions.hmod"
 else
-    python3 "$PORT/tools/craft_recipes.py" "$SOCK" "$CTL" 14 64 28 "$PORT/restrictions.hmod"
+    SHOT_DIR="$SHOT_DIR" python3 "$PORT/tools/craft_recipes.py" "$SOCK" "$CTL" 14 64 28 "$PORT/restrictions.hmod"
 fi
 ctl command "execute in minecraft:the_end run setblock 14 64 28 minecraft:air"
 
 finish
-echo "PASS: the sweep moved a dropped item and an experience orb while the unpowered control stayed; every carried block was placed and read back and an unknown id refused; both mover loot tables dropped one on a pickaxe break and one by hand (counted on the ground or in the inventory) and vanilla stone dropped cobblestone; every carried recipe crafted its declared result and consumed its ingredients; powered attractor pulled, unpowered stayed, pusher pushed away, outside control stayed; the box test pulled the cow one block below the run and left the one two blocks below; placement facings kept and the placed facing drove the pull"
+echo "PASS: the sweep moved a dropped item and an experience orb while the unpowered control stayed; the player was pulled in the powered run while glass boots and the unpowered twin held it; a non-colliding one-way block shoved a stack along its facing in both directions; every carried block was placed and read back and an unknown id refused; both mover loot tables dropped one on a pickaxe break and one by hand (counted on the ground or in the inventory) and vanilla stone dropped cobblestone; an up-facing pusher stamped fall distance 1.0 on the cow it lifted; every carried recipe crafted its declared result and consumed its ingredients; powered attractor pulled, unpowered stayed, pusher pushed away, outside control stayed; the box test pulled the cow one block below the run and left the one two blocks below; placement facings kept and the placed facing drove the pull"

@@ -35,6 +35,11 @@ import sys
 import zipfile
 
 SELFTEST = os.environ.get("SELFTEST") == "1"
+# Where the visual check's screenshot lands (the e2e passes e2e-shots/); a
+# frame of the open crafting screen is taken on the last recipe, while its
+# grid and result slot are filled, so the image can be compared with the
+# parsed slot JSON printed here.
+SHOT_DIR = os.environ.get("SHOT_DIR", "")
 
 GRID = {
     (0, 0): 100, (0, 1): 101, (0, 2): 102,
@@ -190,7 +195,14 @@ def main() -> int:
         got = result()
         print(f"  {recipe['name']}: {json.dumps(got, sort_keys=True)}")
         if not got or got.get("item") != want or got.get("count") != want_count:
-            raise SystemExit(f"FAIL: {recipe['name']}: expected {want_count} {want}, got {got}")
+            raise SystemExit(
+                f"FAIL: {'(selftest: must fail) ' if SELFTEST else ''}{recipe['name']}: "
+                f"expected {want_count} {want}, got {got}"
+            )
+        if SHOT_DIR and index == len(shipped) - 1:
+            path = os.path.join(SHOT_DIR, f"recipe-{recipe['name']}.png")
+            run("screenshot", path)
+            print(f"    screenshot: {path}")
         take_result()
         made = count_of(recipe["result"]["id"])
         left = {item: count_of(item) for item in need}
