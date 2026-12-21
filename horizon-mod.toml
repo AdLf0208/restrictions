@@ -1,10 +1,12 @@
 id = "restrictions"
 name = "Restrictions"
-version = "0.2.3"
+version = "0.2.7"
 description = """A port of Restrictions for Horizon: the Attractor and Pusher blocks move every entity
-in front of them — mobs, dropped stacks, arrows, boats and experience orbs — `signal` cells deep,
-where the signal is the strongest neighbouring redstone level. The carried models, textures, language, recipes and loot travel in the same package as the
-code. One Way and One Way Wall need a per-entity collision shape the API does not have yet."""
+in front of them — mobs, dropped stacks, arrows, boats, experience orbs, and a player, whose push
+is relayed to its own client and skipped while it wears Glass Boots — `signal` cells deep,
+where the signal is the strongest neighbouring redstone level. One Way is a non-colliding block
+that shoves whatever is inside it along its facing. The carried models, textures, language, recipes and loot travel in the same package as the
+code. One Way Wall needs a per-entity collision shape the API does not have yet."""
 authors = ["McJty", "AdLf0208"]
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins,
 # beside data/ and assets/. The id is the resource namespace and the only identity: Cargo's
@@ -20,5 +22,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

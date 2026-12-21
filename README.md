@@ -10,9 +10,19 @@ loot are in `assets/` and `data/`, and the behaviour is in `src/`.
   pos + facing*signal` (its own cell excluded), where `signal` is the strongest neighbouring
   redstone signal (0 = off). Each server tick, **every entity** whose bounding box meets that run
   gets a velocity impulse along the facing — a mob, a dropped stack, an arrow, a boat, an
-  experience orb; a player is skipped, because its own client owns its motion: **−0.1**
-  blocks/tick for the attractor (toward the block) and **+0.1** for the pusher (away). No
-  line-of-sight test (upstream has none).
+  experience orb, and a player, whose push is relayed to its own client
+  (`PlayerRef::set_velocity`) and skipped only while it wears `restrictions:glassboots`, as
+  upstream's client copy is: **−0.1** blocks/tick for the attractor (toward the block) and
+  **+0.1** for the pusher (away). No line-of-sight test (upstream has none).
+- **One Way**: a non-colliding block (its movement collision is declared empty while
+  the glass outline stays) that shoves every entity inside it along its facing by
+  **+0.2** blocks/tick, twice the Pusher, skipping a player that wears
+  `restrictions:glassboots` as upstream's client copy does (the inside callback cannot
+  read equipment, so each player's feet slot is recorded every tick and looked up);
+  facing UP it also stamps the exact fall value **1.0** while the post-push vertical
+  velocity is above −0.5 (the inside vocabulary has no set-fall-distance write, so the
+  server applies it at the entity's own tick post). Its push is heard in
+  `BlockPart::entity_inside` and queued as `EntityWrite::Push`.
 - The two movers own block entity types (`restrictions:attractor`, `restrictions:pusher`) and
   tick through their Part; the facing comes from the block's `facing` property, the level from
   the level in place.
@@ -24,15 +34,12 @@ loot are in `assets/` and `data/`, and the behaviour is in `src/`.
 
 ## Not yet ported (the gaps)
 
-- **One Way** and **One Way Wall**: upstream's One Way is `noCollission()` and pushes on
-  `entityInside`. The pin has the hook (`BlockPart::entity_inside` with `EntityWrite::Push`), but
-  it fires only for a block the entity already collides with (the shape that decides "inside" is
-  not exposed), so a no-collision block never fires it. One Way Wall's collision depends on the
-  entity's velocity, and no per-entity collision shape exists.
-- **Players** cannot be moved server-side: the host refuses a player's push and its client owns
-  its motion, so a player in a run is skipped (and Glass Boots has no observable effect here).
-- **Fall-distance reset** for `facing=up` is not carried yet, though the pin now has the write
-  (`ServerHost::entity_reset_fall_distance`) — it is the next slice.
+- **One Way Wall**: its collision depends on the entity's velocity (and the Glass Boots
+  hide it from a player), and the pin's collision tables select by entity class only
+  (`collision_context_shapes`: item/player/living/other), never by velocity.
+- The client half: the redstone level is not synced to a client copy, Glass Boots
+  suppress only the push, and the client's One Way fall clear is a reset to 0.0 where
+  the server stamps upstream's exact 1.0.
 - McJtyLib's two-block UP/DOWN placement rule is out of scope (vanilla's look direction is used).
 
 ## Building and checking
@@ -41,7 +48,7 @@ Every command runs in this directory; `cargo horizon-mod` fetches the pinned SDK
 `.horizon/sdk/` (gitignored, never packed) on first use.
 
 ```sh
-CARGO_INCREMENTAL=0 cargo test                              # the pure runtime, 16 tests
+CARGO_INCREMENTAL=0 cargo test                              # the pure runtime, 24 tests
 CARGO_INCREMENTAL=0 cargo clippy --all-targets -- -D warnings
 cargo fmt --check                                           # not --all: .horizon/sdk is a path dep
 rm -f Cargo.lock                                            # else the lock is packed and changes the sha256

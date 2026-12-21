@@ -11,5 +11,6 @@
       "values": ["down", "up", "north", "south", "west", "east"]
     }
   },
-  "default_state": { "facing": "north" }
+  "default_state": { "facing": "north" },
+  "collision_shapes": { "default": [] }
 }

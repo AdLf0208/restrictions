@@ -8,10 +8,10 @@
 // meets the run in front of the block, `signal` cells deep (0 = off). Each tick
 // adds ±0.1 blocks/tick along the facing (upstream's AABB intersection).
 // Slice 2 widens the sweep from mobs to every entity the host can push: a
-// dropped stack, an arrow, a boat and an experience orb are moved as the cow is
-// (`runtime::sweeps`); a player is skipped because its own client owns its motion.
-// One Way / One Way Wall need a no-collision block that fires `entity_inside` and
-// are deferred (engine gap).
+// dropped stack, an arrow, a boat and an experience orb are moved as the cow is.
+// Slice 4 adds the player: its push is relayed to its own client
+// (`PlayerRef::set_velocity`), and a player wearing glass boots is skipped as
+// upstream's client copy skips them.
 
 pub const ATTRACTOR: &str = "restrictions:attractor";
 pub const PUSHER: &str = "restrictions:pusher";
@@ -153,14 +153,79 @@ pub fn push_budget(signal: i32) -> usize {
 /// Whether a mover sweeps the entity `id` that its run caught.
 ///
 /// Upstream swept every `Entity` in the volume — `getEntitiesOfClass(Entity.class, …)`
-/// (`BaseTileEntity.java:70`) is a cow, a dropped stack, an arrow, a boat and an
-/// experience orb alike — and the pin's [`mod_api::EntityRef::push`] moves every
-/// simulated entity as vanilla's `Entity.push` does. The one entity it refuses is a
-/// player, whose motion its own client owns, so a player in the run is skipped
-/// rather than attempted: it must not spend the run's budget, and a later API that
-/// could move a player must not make this port do so by accident.
-pub fn sweeps(id: u32, players: &[u32]) -> bool {
-    !players.contains(&id)
+/// (`BaseTileEntity.java:70`) is a cow, a dropped stack, an arrow, a boat, an experience orb
+/// and a player alike. What differs is the write: a player's motion is owned by its client,
+/// so its push is relayed with [`PlayerRef::set_velocity`](mod_api::PlayerRef), every other
+/// entity's with [`EntityRef::push`](mod_api::EntityRef::push).
+pub fn is_player(id: u32, players: &[u32]) -> bool {
+    players.contains(&id)
+}
+
+/// The item whose boots exempt a player from the mover's push.
+pub const GLASSBOOTS: &str = "restrictions:glassboots";
+
+/// Whether a player wearing the Glass Boots feels a mover's push.
+///
+/// Upstream applies the force to a player from its own client
+/// (`BaseTileEntity.java:80-98`) and that copy is skipped for a player wearing
+/// `restrictions:glassboots` (`GlassBoots.java:33-35`). The port relays that same client
+/// copy through `PlayerRef::set_velocity`, so the boots skip it here too: any other boots,
+/// or none, leave it in place.
+pub fn player_push_allowed(wearing_glassboots: bool) -> bool {
+    !wearing_glassboots
+}
+
+/// The vertical velocity above which an up-facing mover keeps stamping the fall
+/// distance: upstream's literal `-0.5` (`BaseTileEntity.java:73-75`).
+pub const FALL_STAMP_ABOVE: f64 = -0.5;
+
+/// The fall distance a mover stamps on an entity it just pushed, if any.
+///
+/// Upstream, after the push (`BaseTileEntity.java:73-75`): when the mover faces
+/// UP and the entity's vertical velocity is above [`FALL_STAMP_ABOVE`],
+/// `fallDistance` is forced to `1.0`, so a lift is not banked as a fall. The
+/// pin's `EntityRef::set_fall_distance` writes exactly that value; its
+/// `reset_fall_distance` helper would write `0.0`, a different number.
+pub fn fall_distance_stamp(facing: [i32; 3], velocity_y: f64) -> Option<f64> {
+    (facing[1] > 0 && velocity_y > FALL_STAMP_ABOVE).then_some(1.0)
+}
+
+/// The One Way block's shove along its facing, per tick and per entity: the
+/// Pusher's impulse is 0.1, and `OneWayBlock.java:41-48` adds `facing * 0.2`.
+pub const ONEWAY_PUSH: f64 = 0.2;
+
+/// The velocity the One Way block adds to an entity inside it, along its facing.
+///
+/// Upstream's `entityInside` shoves every entity, on both sides
+/// (`OneWayBlock.java:41-57`); the port hears it in `BlockPart::entity_inside` and
+/// queues the same write. A no-collision block is what lets the entity be inside.
+pub fn oneway_impulse(facing: [i32; 3]) -> [f64; 3] {
+    [
+        f64::from(facing[0]) * ONEWAY_PUSH,
+        f64::from(facing[1]) * ONEWAY_PUSH,
+        f64::from(facing[2]) * ONEWAY_PUSH,
+    ]
+}
+
+/// The fall distance an UP-facing One Way stamps on a rising pass, if any.
+///
+/// Upstream runs this **after** the shove (`OneWayBlock.java:46-48`), the same
+/// clause the movers use (`BaseTileEntity.java:73-75`): only facing UP, and only
+/// while the post-push vertical velocity is above [`FALL_STAMP_ABOVE`]. The value
+/// is the movers' exact `1.0` (`fallDistance = 1.0F`), not a reset to zero.
+pub fn oneway_fall_stamp(facing: [i32; 3], velocity_y: f64) -> Option<f64> {
+    (facing[1] > 0 && velocity_y + ONEWAY_PUSH > FALL_STAMP_ABOVE).then_some(1.0)
+}
+
+/// Whether the One Way's inside shove is queued for a swept entity.
+///
+/// Upstream's client copy pushes players only and skips a player wearing
+/// `restrictions:glassboots` (`OneWayBlock.java:49-57`). The inside callback
+/// cannot read equipment, so the port knows it from the per-tick record
+/// (`player_tick_post`): the kind is part of the rule, because a stale record
+/// must never gate a mob.
+pub fn oneway_push_allowed(kind: &str, wearing_glassboots: bool) -> bool {
+    !(kind == "minecraft:player" && wearing_glassboots)
 }
 
 #[cfg(test)]
@@ -309,20 +374,24 @@ mod tests {
     }
 
     #[test]
-    fn a_mover_sweeps_every_entity_except_a_player() {
-        // Upstream swept every `Entity` in the run — a cow, a dropped stack, an arrow, a boat
-        // and an experience orb alike (`BaseTileEntity.java:70`) — and the pin moves all of
-        // them with `EntityRef::push`. The one entity it refuses is a player, whose motion its
-        // client owns, so a player in the run is skipped and spends none of the run's budget.
+    fn a_player_is_swept_through_its_own_client() {
+        // Upstream sweeps every `Entity` (`BaseTileEntity.java:70`), a player included. At the
+        // campaign pin a player's push is written through its client (`player_set_velocity`),
+        // every other entity's through `EntityRef::push`; the id is what tells them apart.
         let players = [41];
-        assert!(!sweeps(41, &players), "a player in the run is skipped");
+        assert!(is_player(41, &players), "a player in the run is a player");
         for id in [42, 43, 44, 45, 46] {
-            assert!(sweeps(id, &players), "entity {id} is swept");
+            assert!(!is_player(id, &players), "entity {id} is not a player");
         }
-        assert!(
-            sweeps(41, &[]),
-            "no player in the level leaves nothing to skip"
-        );
+        assert!(!is_player(41, &[]), "no player in the level leaves none");
+    }
+
+    #[test]
+    fn glass_boots_skip_the_player_push() {
+        // Upstream's client copy skips a player wearing glass boots (`GlassBoots.java:33-35`);
+        // no boots or any other boots leave the push in place.
+        assert!(!player_push_allowed(true), "glass boots skip the push");
+        assert!(player_push_allowed(false), "other boots keep it");
     }
 
     #[test]
@@ -344,6 +413,89 @@ mod tests {
         assert_eq!(push_budget(1), 4);
         assert_eq!(push_budget(15), 60);
         assert!(push_budget(15) <= ENTITIES_PER_CELL * 15);
+    }
+
+    #[test]
+    fn an_upward_mover_stamps_fall_distance_only_while_rising() {
+        // Upstream `BaseTileEntity.java:73-75`: after the push, a UP-facing mover
+        // forces `fallDistance = 1.0` while the entity's vertical velocity is above
+        // -0.5, so a lift is not banked as a fall.
+        assert_eq!(fall_distance_stamp([0, 1, 0], 0.02), Some(1.0));
+        assert_eq!(fall_distance_stamp([0, 1, 0], -0.4), Some(1.0));
+        assert_eq!(
+            fall_distance_stamp([0, 1, 0], -0.5),
+            None,
+            "the bound is strict"
+        );
+        assert_eq!(fall_distance_stamp([0, 1, 0], -0.6), None);
+    }
+
+    #[test]
+    fn only_an_upward_mover_stamps_fall_distance() {
+        // A horizontal or downward run never banks a fall: the entity keeps its own value.
+        assert_eq!(fall_distance_stamp([1, 0, 0], 0.1), None);
+        assert_eq!(fall_distance_stamp([0, 0, 1], -0.1), None);
+        assert_eq!(fall_distance_stamp([0, -1, 0], 0.1), None);
+    }
+
+    #[test]
+    fn a_oneway_shoves_along_its_facing_at_twice_the_pusher() {
+        // Upstream `OneWayBlock.java:41-48` adds `facing * 0.2` on `entityInside`, for every
+        // entity; the Pusher's own impulse is 0.1, so the One Way shove is exactly twice it.
+        assert_eq!(oneway_impulse([1, 0, 0]), [0.2, 0.0, 0.0]);
+        assert_eq!(oneway_impulse([0, 0, 1]), [0.0, 0.0, 0.2]);
+        assert_eq!(oneway_impulse([0, 1, 0]), [0.0, 0.2, 0.0]);
+        for facing in [[1, 0, 0], [0, 0, 1], [0, 1, 0], [0, -1, 0]] {
+            let pusher = impulse(Mover::Pusher, facing);
+            let shove = oneway_impulse(facing);
+            for axis in 0..3 {
+                assert!(
+                    (shove[axis] - 2.0 * pusher[axis]).abs() < 1e-12,
+                    "facing {facing:?} axis {axis}: {shove:?} is not twice {pusher:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_upward_oneway_stamps_the_exact_fall_value() {
+        // The clause reads the velocity **after** the shove (`OneWayBlock.java:46-48`), so an
+        // UP-facing One Way stamps while vy + 0.2 > -0.5, i.e. while vy > -0.7, and the value
+        // is upstream's literal 1.0 (`fallDistance = 1.0F`), not a reset to zero.
+        assert_eq!(oneway_fall_stamp([0, 1, 0], 0.0), Some(1.0));
+        assert_eq!(oneway_fall_stamp([0, 1, 0], -0.69), Some(1.0));
+        assert_eq!(oneway_fall_stamp([0, 1, 0], -0.71), None);
+    }
+
+    #[test]
+    fn only_an_upward_oneway_stamps_fall() {
+        for facing in [[1, 0, 0], [0, 0, 1], [0, -1, 0]] {
+            assert_eq!(oneway_fall_stamp(facing, 1.0), None, "{facing:?}");
+        }
+    }
+
+    #[test]
+    fn glass_boots_gate_only_a_player() {
+        // Upstream's client copy skips a player wearing `restrictions:glassboots`
+        // (`OneWayBlock.java:49-57`). The record is per side and id, so a stale entry must
+        // never gate a mob: the kind is part of the rule.
+        assert!(!oneway_push_allowed("minecraft:player", true));
+        assert!(oneway_push_allowed("minecraft:player", false));
+        assert!(oneway_push_allowed("minecraft:cow", true));
+    }
+
+    #[test]
+    fn the_oneway_block_declares_an_empty_movement_collision() {
+        // The shove is only heard when an entity can enter the block: upstream's One Way is
+        // `noCollission()` (`OneWayBlock.java:25-36`), and the content expresses that as an
+        // empty `collision_shapes` table while the glass outline stays (still selectable and
+        // breakable). Without it the inside walk never sweeps the block and the Part is dead.
+        let declaration = include_str!("../data/restrictions/horizon/block/oneway.json");
+        let compact: String = declaration.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("\"collision_shapes\":{\"default\":[]}"),
+            "oneway.json must declare an empty movement collision: {declaration}"
+        );
     }
 
     #[test]
